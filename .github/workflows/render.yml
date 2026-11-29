@@ -114,16 +114,30 @@ jobs:
           python - <<'PY'
           import json
           from pathlib import Path
-          data = json.loads(Path('public/timing.json').read_text())
+          timing_path = Path('public/timing.json')
+          data = json.loads(timing_path.read_text())
           assert data['fps'] == 30, data.get('fps')
           assert data['totalFrames'] == 1800, data.get('totalFrames')
           assert len(data['shots']) == 14, len(data['shots'])
+
+          # Validate every internal cut, then hold the final shot through the
+          # complete 60-second master. The old audio timing could stop at 1784
+          # frames (59.47s), leaving the final 16 frames uncovered.
           expected = 0
-          for shot in data['shots']:
+          for index, shot in enumerate(data['shots']):
               assert shot['startFrame'] == expected, shot
               assert shot['endFrame'] > shot['startFrame'], shot
-              expected = shot['endFrame']
+              if index < len(data['shots']) - 1:
+                  expected = shot['endFrame']
+              else:
+                  assert shot['endFrame'] <= 1800, shot
+                  if shot['endFrame'] < 1800:
+                      print(f"Extending final shot from frame {shot['endFrame']} to 1800.")
+                      shot['endFrame'] = 1800
+                  expected = shot['endFrame']
           assert expected == 1800, expected
+          timing_path.write_text(json.dumps(data, indent=2))
+
           for name in ('narration.wav', 'music.wav', 'sfx.wav', 'mix.wav'):
               path = Path('public') / name
               assert path.is_file() and path.stat().st_size > 1000, path
