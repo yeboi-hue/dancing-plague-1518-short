@@ -1,366 +1,229 @@
-name: Render Dancing Plague of 1518 (ZIP Upload)
+name: Diagnose Dancing Plague Existing Chunks (NO RENDER)
 
 on:
   workflow_dispatch:
     inputs:
-      scale:
-        description: "Output scale (1.3333 = 1440x2560 master)"
-        type: choice
-        options: ["1.3333", "1", "0.5"]
+      source_run_id:
+        description: "Failed rendering Run ID containing the 12 existing chunks"
+        type: string
         required: true
-        default: "1.3333"
-      chunks:
-        description: "Parallel frame chunks"
-        type: choice
-        options: ["12", "16", "20"]
-        required: true
-        default: "12"
-  push:
-    branches: [main]
-    paths:
-      - "Dancing-Plague-1518.zip"
+        default: "46266638972"
 
 permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: dancing-plague-zip-${{ github.ref }}
-  cancel-in-progress: false
-
-env:
-  PROJECT_ZIP: Dancing-Plague-1518.zip
-  PROJECT_DIR: .render-work/Dancing-Plague-1518
-  NODE_VERSION: "20"
-  PYTHON_VERSION: "3.11"
-  FPS: "30"
-  TOTAL_FRAMES: "1800"
-  RENDER_CONCURRENCY: "1"
-
 jobs:
-  prepare:
-    name: Extract ZIP and prepare synchronized audio
+  diagnose:
+    name: Inspect existing chunks and frame timeline (NO RENDER)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      chunk_matrix: ${{ steps.matrix.outputs.chunk_matrix }}
-      chunk_count: ${{ steps.matrix.outputs.chunk_count }}
-      total_frames: ${{ steps.timing.outputs.total_frames }}
-      scale: ${{ steps.settings.outputs.scale }}
-    steps:
-      - name: Check out repository (ZIP stays uploaded as an archive)
-        uses: actions/checkout@v4
+    timeout-minutes: 30
 
-      - name: Extract uploaded project ZIP
+    steps:
+      - name: Validate source Run ID
         shell: bash
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
         run: |
           set -euo pipefail
-          test -s "$PROJECT_ZIP" || { echo "Missing $PROJECT_ZIP in repository root."; exit 1; }
-          mkdir -p .render-work
-          unzip -q "$PROJECT_ZIP" -d .render-work
-          test -f "$PROJECT_DIR/package.json"
-          test -f "$PROJECT_DIR/scripts/make_audio.py"
-          test -f "$PROJECT_DIR/src/index.ts"
-          echo "Extracted project to $PROJECT_DIR"
+          if ! [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Source Run ID must contain only digits."
+            exit 1
+          fi
 
-      - name: Set up Node and cache npm/Remotion browser
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: Cache npm and Remotion browser
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.npm
-            ~/.cache/remotion
-          key: ${{ runner.os }}-node${{ env.NODE_VERSION }}-remotion-${{ hashFiles('Dancing-Plague-1518.zip') }}
-          restore-keys: |
-            ${{ runner.os }}-node${{ env.NODE_VERSION }}-remotion-
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: .render-work/Dancing-Plague-1518/requirements.txt
-
-      - name: Install system audio tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg espeak-ng
-
-      - name: Install Python requirements
-        working-directory: .render-work/Dancing-Plague-1518
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-
-      - name: Install JavaScript dependencies
-        working-directory: .render-work/Dancing-Plague-1518
-        run: npm install --no-audit --no-fund
-
-      - name: Ensure Remotion Chromium
-        working-directory: .render-work/Dancing-Plague-1518
-        run: npx remotion browser ensure
-
-      - name: Generate final narration, score, SFX and timing
-        working-directory: .render-work/Dancing-Plague-1518
-        run: python scripts/make_audio.py
-
-      - name: Validate prepared media and shot timing
-        id: timing
-        working-directory: .render-work/Dancing-Plague-1518
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          timing_path = Path('public/timing.json')
-          data = json.loads(timing_path.read_text())
-          assert data['fps'] == 30, data.get('fps')
-          assert data['totalFrames'] == 1800, data.get('totalFrames')
-          assert len(data['shots']) == 14, len(data['shots'])
-
-          # Validate every internal cut, then hold the final shot through the
-          # complete 60-second master. The old audio timing could stop at 1784
-          # frames (59.47s), leaving the final 16 frames uncovered.
-          expected = 0
-          for index, shot in enumerate(data['shots']):
-              assert shot['startFrame'] == expected, shot
-              assert shot['endFrame'] > shot['startFrame'], shot
-              if index < len(data['shots']) - 1:
-                  expected = shot['endFrame']
-              else:
-                  assert shot['endFrame'] <= 1800, shot
-                  if shot['endFrame'] < 1800:
-                      print(f"Extending final shot from frame {shot['endFrame']} to 1800.")
-                      shot['endFrame'] = 1800
-                  expected = shot['endFrame']
-          assert expected == 1800, expected
-          timing_path.write_text(json.dumps(data, indent=2))
-
-          for name in ('narration.wav', 'music.wav', 'sfx.wav', 'mix.wav'):
-              path = Path('public') / name
-              assert path.is_file() and path.stat().st_size > 1000, path
-          print('Prepared-media validation passed: 14 shots, 1800 frames, all audio stems present.')
-          PY
-          echo "total_frames=1800" >> "$GITHUB_OUTPUT"
-
-      - name: Choose exact parallel chunk matrix
-        id: matrix
-        working-directory: .render-work/Dancing-Plague-1518
-        env:
-          REQUESTED_CHUNKS: ${{ inputs.chunks || '12' }}
-        run: |
-          python scripts/chunk_bounds.py --total 1800 --count "$REQUESTED_CHUNKS" --matrix > chunk-matrix.json
-          echo "chunk_count=$REQUESTED_CHUNKS" >> "$GITHUB_OUTPUT"
-          echo "chunk_matrix=$(cat chunk-matrix.json)" >> "$GITHUB_OUTPUT"
-
-      - name: Save output scale
-        id: settings
-        env:
-          REQUESTED_SCALE: ${{ inputs.scale || '1.3333' }}
-        run: |
-          case "$REQUESTED_SCALE" in 0.5|1|1.3333) ;; *) echo "Unsupported scale: $REQUESTED_SCALE"; exit 2 ;; esac
-          echo "scale=$REQUESTED_SCALE" >> "$GITHUB_OUTPUT"
-
-      - name: Upload prepared synchronized audio and timing
-        uses: actions/upload-artifact@v4
-        with:
-          name: prepared-media
-          path: |
-            .render-work/Dancing-Plague-1518/public/narration.wav
-            .render-work/Dancing-Plague-1518/public/music.wav
-            .render-work/Dancing-Plague-1518/public/sfx.wav
-            .render-work/Dancing-Plague-1518/public/mix.wav
-            .render-work/Dancing-Plague-1518/public/timing.json
-            .render-work/Dancing-Plague-1518/public/voiceover.txt
-            .render-work/Dancing-Plague-1518/public/audio-cues.json
-          if-no-files-found: error
-          retention-days: 2
-
-  render_chunk:
-    name: Render chunk ${{ matrix.chunk }}
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      max-parallel: 20
-      matrix:
-        chunk: ${{ fromJSON(needs.prepare.outputs.chunk_matrix) }}
-    steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Extract uploaded project ZIP
-        run: |
-          set -euo pipefail
-          mkdir -p .render-work
-          unzip -q "$PROJECT_ZIP" -d .render-work
-          test -f "$PROJECT_DIR/package.json"
-          test -f "$PROJECT_DIR/src/index.ts"
-
-      - name: Set up Node and restore npm/Remotion cache
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: Restore npm and Remotion browser cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.npm
-            ~/.cache/remotion
-          key: ${{ runner.os }}-node${{ env.NODE_VERSION }}-remotion-${{ hashFiles('Dancing-Plague-1518.zip') }}
-          restore-keys: |
-            ${{ runner.os }}-node${{ env.NODE_VERSION }}-remotion-
-
-      - name: Install JavaScript dependencies
-        working-directory: .render-work/Dancing-Plague-1518
-        run: npm install --no-audit --no-fund
-
-      - name: Ensure Remotion Chromium
-        working-directory: .render-work/Dancing-Plague-1518
-        run: npx remotion browser ensure
-
-      - name: Download prepared narration and timing
+      - name: Download existing prepared media (no rendering)
         uses: actions/download-artifact@v4
         with:
           name: prepared-media
-          path: .render-work/Dancing-Plague-1518/prepared-media
+          path: prepared-media
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Restore prepared public media
-        working-directory: .render-work/Dancing-Plague-1518
-        run: |
-          mkdir -p public chunks
-          cp prepared-media/* public/
-
-      - name: Calculate exact inclusive frame range
-        id: range
-        working-directory: .render-work/Dancing-Plague-1518
-        env:
-          CHUNK_INDEX: ${{ matrix.chunk }}
-          CHUNK_COUNT: ${{ needs.prepare.outputs.chunk_count }}
-          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
-        run: |
-          RANGE="$(python scripts/chunk_bounds.py --total "$TOTAL_FRAMES" --count "$CHUNK_COUNT" --index "$CHUNK_INDEX")"
-          echo "range=$RANGE" >> "$GITHUB_OUTPUT"
-          echo "Chunk $CHUNK_INDEX renders inclusive frames $RANGE."
-
-      - name: Render H.264 chunk at selected quality scale
-        working-directory: .render-work/Dancing-Plague-1518
-        env:
-          FRAME_RANGE: ${{ steps.range.outputs.range }}
-          SCALE: ${{ needs.prepare.outputs.scale }}
-          CHUNK_INDEX: ${{ matrix.chunk }}
-        run: |
-          PADDED="$(printf '%02d' "$CHUNK_INDEX")"
-          npx remotion render src/index.ts DancingPlague1518 "chunks/chunk-${PADDED}.mp4" \
-            --codec h264 --crf 16 --scale "$SCALE" --frames "$FRAME_RANGE" \
-            --gl=swangle --concurrency="$RENDER_CONCURRENCY" --timeout=600000
-          test -s "chunks/chunk-${PADDED}.mp4"
-
-      - name: Upload rendered silent video chunk
-        uses: actions/upload-artifact@v4
+      - name: Download existing rendered chunks (no rendering)
+        uses: actions/download-artifact@v4
         with:
-          name: chunk-${{ matrix.chunk }}
-          path: .render-work/Dancing-Plague-1518/chunks/chunk-*.mp4
-          if-no-files-found: error
-          retention-days: 2
-
-  assemble:
-    name: Assemble and verify final MP4
-    needs: [prepare, render_chunk]
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Confirm original ZIP remains available
-        run: test -s "$PROJECT_ZIP"
+          pattern: chunk-*
+          path: rendered-chunks
+          merge-multiple: true
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Download all rendered chunks
-        uses: actions/download-artifact@v4
-        with:
-          pattern: chunk-*
-          path: rendered-chunks
-          merge-multiple: true
-
-      - name: Download prepared synchronized audio
-        uses: actions/download-artifact@v4
-        with:
-          name: prepared-media
-          path: prepared-media
-
-      - name: Verify chunk set and create ordered concat list
+      - name: Inspect chunk frame counts, timing and composition duration
+        shell: bash
         env:
-          CHUNK_COUNT: ${{ needs.prepare.outputs.chunk_count }}
-          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
         run: |
-          python - <<'PY'
-          import os
+          set -euo pipefail
+          mkdir -p diagnostic-output
+
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import zipfile
           from pathlib import Path
-          count = int(os.environ['CHUNK_COUNT'])
-          total = int(os.environ['TOTAL_FRAMES'])
-          folder = Path('rendered-chunks')
-          expected = [f'chunk-{i:02d}.mp4' for i in range(count)]
-          found = sorted(p.name for p in folder.glob('chunk-*.mp4'))
-          if found != expected:
-              raise SystemExit(f'Chunk set mismatch. Expected {expected}; found {found}')
-          lines = []
-          for name in expected:
-              path = folder / name
-              if not path.is_file() or path.stat().st_size < 1000:
-                  raise SystemExit(f'Missing or empty chunk: {path}')
-              lines.append(f"file '{path.resolve().as_posix()}'")
-          Path('chunks.txt').write_text('\n'.join(lines) + '\n')
-          print(f'Validated {count} ordered chunks for {total} expected frames.')
+
+          report = []
+          def log(message=""):
+              print(message)
+              report.append(str(message))
+
+          chunk_dir = Path("rendered-chunks")
+          chunk_files = sorted(
+              chunk_dir.glob("chunk-*.mp4"),
+              key=lambda p: int(p.stem.split("-")[-1])
+          )
+
+          log(f"Source Run ID: {__import__('os').environ['SOURCE_RUN_ID']}")
+          log(f"Chunk files found: {len(chunk_files)}")
+          log()
+
+          total_chunk_frames = 0
+          for path in chunk_files:
+              result = subprocess.run(
+                  [
+                      "ffprobe", "-v", "error", "-count_frames",
+                      "-select_streams", "v:0",
+                      "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration",
+                      "-of", "json", str(path)
+                  ],
+                  check=True, capture_output=True, text=True
+              )
+              streams = json.loads(result.stdout).get("streams", [])
+              if len(streams) != 1:
+                  log(f"{path.name}: ERROR - expected one video stream, found {len(streams)}")
+                  continue
+
+              stream = streams[0]
+              raw_count = stream.get("nb_read_frames")
+              count = int(raw_count) if raw_count is not None and str(raw_count).isdigit() else 0
+              total_chunk_frames += count
+              log(
+                  f"{path.name}: frames={count}, "
+                  f"size={stream.get('width')}x{stream.get('height')}, "
+                  f"fps={stream.get('r_frame_rate')}, "
+                  f"duration={stream.get('duration')}"
+              )
+
+          log()
+          log(f"TOTAL FRAMES ACROSS CHUNKS: {total_chunk_frames}")
+          log(f"EXPECTED MASTER FRAMES: 1800")
+          log(f"FRAME DIFFERENCE: {total_chunk_frames - 1800}")
+          log()
+
+          timing_path = Path("prepared-media/timing.json")
+          if timing_path.is_file():
+              timing = json.loads(timing_path.read_text())
+              log("TIMING JSON:")
+              log(f"  fps: {timing.get('fps')}")
+              log(f"  totalFrames: {timing.get('totalFrames')}")
+              shots = timing.get("shots", [])
+              log(f"  shots: {len(shots)}")
+              if shots:
+                  last = shots[-1]
+                  log(f"  final shot startFrame: {last.get('startFrame')}")
+                  log(f"  final shot endFrame: {last.get('endFrame')}")
+          else:
+              log("TIMING JSON: prepared-media/timing.json not found")
+
+          log()
+          project_zip = Path("Dancing-Plague-1518.zip")
+          if project_zip.is_file():
+              log("PROJECT COMPOSITION SOURCE MATCHES:")
+              with zipfile.ZipFile(project_zip) as archive:
+                  matches = 0
+                  for name in archive.namelist():
+                      if not name.endswith((".ts", ".tsx", ".js", ".jsx", ".json")):
+                          continue
+                      if "node_modules/" in name:
+                          continue
+                      try:
+                          text = archive.read(name).decode("utf-8", errors="replace")
+                      except Exception:
+                          continue
+                      lines = text.splitlines()
+                      for line_number, line in enumerate(lines, 1):
+                          if any(term in line for term in (
+                              "durationInFrames", "1784", "1800",
+                              "DancingPlague1518", "totalFrames"
+                          )):
+                              log(f"  {name}:{line_number}: {line.strip()[:240]}")
+                              matches += 1
+                              if matches >= 80:
+                                  log("  (stopped after 80 matching source lines)")
+                                  break
+                      if matches >= 80:
+                          break
+                  if matches == 0:
+                      log("  No duration-related source lines found.")
+          else:
+              log("PROJECT ZIP: Dancing-Plague-1518.zip not found in repository root.")
+
+          Path("diagnostic-output/diagnostic-report.txt").write_text(
+              "\n".join(report) + "\n",
+              encoding="utf-8"
+          )
           PY
 
-      - name: Concatenate silent chunks without re-encoding
-        run: ffmpeg -y -v error -f concat -safe 0 -i chunks.txt -c:v copy -an silent-video.mp4
-
-      - name: Mux the complete 48 kHz audio mix exactly once
+      - name: Recreate the original silent concat and inspect its frame count
+        shell: bash
         run: |
-          mkdir -p out
-          ffmpeg -y -v error -i silent-video.mp4 -i prepared-media/mix.wav \
-            -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 320k -ar 48000 \
-            -t 60 -movflags +faststart out/dancing-plague-1518.mp4
-
-      - name: Verify final MP4 dimensions, codec, frame rate and audio
-        env:
-          OUTPUT_SCALE: ${{ needs.prepare.outputs.scale }}
-        run: |
-          python - <<'PY'
-          import json, os, subprocess
-          scale = float(os.environ['OUTPUT_SCALE'])
-          expected_w, expected_h = round(1080 * scale), round(1920 * scale)
-          result = subprocess.run([
-              'ffprobe', '-v', 'error', '-count_frames', '-show_streams',
-              '-show_format', '-of', 'json', 'out/dancing-plague-1518.mp4'
-          ], check=True, capture_output=True, text=True)
-          data = json.loads(result.stdout)
-          video = next(s for s in data['streams'] if s['codec_type'] == 'video')
-          audio = next(s for s in data['streams'] if s['codec_type'] == 'audio')
-          assert video['codec_name'] == 'h264', video['codec_name']
-          assert (video['width'], video['height']) == (expected_w, expected_h)
-          assert video['r_frame_rate'] == '30/1', video['r_frame_rate']
-          assert int(video.get('nb_read_frames', 0)) == 1800, video.get('nb_read_frames')
-          assert audio['sample_rate'] == '48000', audio['sample_rate']
-          assert 'mp4' in data['format']['format_name']
-          print(f'Verified H.264 {expected_w}x{expected_h}, 30 FPS, 1800 frames, 48 kHz audio.')
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          chunks = sorted(
+              Path("rendered-chunks").glob("chunk-*.mp4"),
+              key=lambda p: int(p.stem.split("-")[-1])
+          )
+          if not chunks:
+              raise SystemExit("No existing chunks were downloaded.")
+          Path("diagnostic-output/chunks.txt").write_text(
+              "".join(f"file '{p.resolve().as_posix()}'\n" for p in chunks)
+          )
           PY
 
-      - name: Upload final Shorts MP4
+          ffmpeg -y -v error -f concat -safe 0 \
+            -i diagnostic-output/chunks.txt \
+            -map 0:v:0 -c:v copy -an \
+            diagnostic-output/silent-concat.mp4
+
+          ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration \
+            -of json diagnostic-output/silent-concat.mp4 \
+            > diagnostic-output/concat-probe.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("diagnostic-output/concat-probe.json").read_text())
+          streams = data.get("streams", [])
+          if not streams:
+              raise SystemExit("FFprobe found no video stream in the diagnostic concat.")
+          stream = streams[0]
+          summary = (
+              "ORIGINAL-STYLE CONCAT RESULT:\n"
+              f"  frames: {stream.get('nb_read_frames')}\n"
+              f"  size: {stream.get('width')}x{stream.get('height')}\n"
+              f"  fps: {stream.get('r_frame_rate')}\n"
+              f"  duration: {stream.get('duration')}\n"
+          )
+          print(summary)
+          with Path("diagnostic-output/diagnostic-report.txt").open("a") as f:
+              f.write("\n" + summary)
+          PY
+
+      - name: Upload diagnostic report only
         uses: actions/upload-artifact@v4
         with:
-          name: dancing-plague-1518-final-mp4
-          path: out/dancing-plague-1518.mp4
+          name: dancing-plague-frame-diagnostic
+          path: diagnostic-output/diagnostic-report.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
           
