@@ -1,23 +1,33 @@
-name: Diagnose Dancing Plague Existing Chunks (NO RENDER)
+name: Recover Dancing Plague MP4 (ASSEMBLY ONLY)
+run-name: Assemble existing Dancing Plague chunks from run ${{ inputs.source_run_id }}
 
 on:
   workflow_dispatch:
     inputs:
       source_run_id:
-        description: "Failed rendering Run ID containing the 12 existing chunks"
+        description: "Run ID that contains the already-rendered chunks and prepared media"
         type: string
         required: true
         default: "46266638972"
+      audio_file:
+        description: "Optional audio path inside prepared-media (leave blank for automatic detection)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: dancing-plague-assembly-${{ inputs.source_run_id }}
+  cancel-in-progress: false
+
 jobs:
-  diagnose:
-    name: Inspect existing chunks and frame timeline (NO RENDER)
+  assemble:
+    name: Reuse existing chunks and assemble final MP4 (NO REMOTION RENDER)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
 
     steps:
       - name: Validate source Run ID
@@ -27,12 +37,9 @@ jobs:
         run: |
           set -euo pipefail
           if ! [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
-            echo "Source Run ID must contain only digits."
+            echo "::error::Source Run ID must contain digits only."
             exit 1
           fi
-
-      - name: Check out repository
-        uses: actions/checkout@v4
 
       - name: Download existing prepared media (no rendering)
         uses: actions/download-artifact@v4
@@ -45,185 +52,377 @@ jobs:
       - name: Download existing rendered chunks (no rendering)
         uses: actions/download-artifact@v4
         with:
-          pattern: chunk-*
+          pattern: "chunk-*"
           path: rendered-chunks
           merge-multiple: true
           run-id: ${{ inputs.source_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install FFmpeg
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
 
-      - name: Inspect chunk frame counts, timing and composition duration
+      - name: Validate chunk sequence and frame timeline
         shell: bash
-        env:
-          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
         run: |
           set -euo pipefail
-          mkdir -p diagnostic-output
+          mkdir -p assembly-output
 
           python3 - <<'PY'
           import json
+          import re
           import subprocess
-          import zipfile
           from pathlib import Path
-
-          report = []
-          def log(message=""):
-              print(message)
-              report.append(str(message))
-
-          chunk_dir = Path("rendered-chunks")
-          chunk_files = sorted(
-              chunk_dir.glob("chunk-*.mp4"),
-              key=lambda p: int(p.stem.split("-")[-1])
-          )
-
-          log(f"Source Run ID: {__import__('os').environ['SOURCE_RUN_ID']}")
-          log(f"Chunk files found: {len(chunk_files)}")
-          log()
-
-          total_chunk_frames = 0
-          for path in chunk_files:
-              result = subprocess.run(
-                  [
-                      "ffprobe", "-v", "error", "-count_frames",
-                      "-select_streams", "v:0",
-                      "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration",
-                      "-of", "json", str(path)
-                  ],
-                  check=True, capture_output=True, text=True
-              )
-              streams = json.loads(result.stdout).get("streams", [])
-              if len(streams) != 1:
-                  log(f"{path.name}: ERROR - expected one video stream, found {len(streams)}")
-                  continue
-
-              stream = streams[0]
-              raw_count = stream.get("nb_read_frames")
-              count = int(raw_count) if raw_count is not None and str(raw_count).isdigit() else 0
-              total_chunk_frames += count
-              log(
-                  f"{path.name}: frames={count}, "
-                  f"size={stream.get('width')}x{stream.get('height')}, "
-                  f"fps={stream.get('r_frame_rate')}, "
-                  f"duration={stream.get('duration')}"
-              )
-
-          log()
-          log(f"TOTAL FRAMES ACROSS CHUNKS: {total_chunk_frames}")
-          log(f"EXPECTED MASTER FRAMES: 1800")
-          log(f"FRAME DIFFERENCE: {total_chunk_frames - 1800}")
-          log()
 
           timing_path = Path("prepared-media/timing.json")
-          if timing_path.is_file():
-              timing = json.loads(timing_path.read_text())
-              log("TIMING JSON:")
-              log(f"  fps: {timing.get('fps')}")
-              log(f"  totalFrames: {timing.get('totalFrames')}")
-              shots = timing.get("shots", [])
-              log(f"  shots: {len(shots)}")
-              if shots:
-                  last = shots[-1]
-                  log(f"  final shot startFrame: {last.get('startFrame')}")
-                  log(f"  final shot endFrame: {last.get('endFrame')}")
-          else:
-              log("TIMING JSON: prepared-media/timing.json not found")
+          if not timing_path.is_file():
+              raise SystemExit("Missing prepared-media/timing.json; refusing to guess the video duration.")
 
-          log()
-          project_zip = Path("Dancing-Plague-1518.zip")
-          if project_zip.is_file():
-              log("PROJECT COMPOSITION SOURCE MATCHES:")
-              with zipfile.ZipFile(project_zip) as archive:
-                  matches = 0
-                  for name in archive.namelist():
-                      if not name.endswith((".ts", ".tsx", ".js", ".jsx", ".json")):
-                          continue
-                      if "node_modules/" in name:
-                          continue
-                      try:
-                          text = archive.read(name).decode("utf-8", errors="replace")
-                      except Exception:
-                          continue
-                      lines = text.splitlines()
-                      for line_number, line in enumerate(lines, 1):
-                          if any(term in line for term in (
-                              "durationInFrames", "1784", "1800",
-                              "DancingPlague1518", "totalFrames"
-                          )):
-                              log(f"  {name}:{line_number}: {line.strip()[:240]}")
-                              matches += 1
-                              if matches >= 80:
-                                  log("  (stopped after 80 matching source lines)")
-                                  break
-                      if matches >= 80:
-                          break
-                  if matches == 0:
-                      log("  No duration-related source lines found.")
-          else:
-              log("PROJECT ZIP: Dancing-Plague-1518.zip not found in repository root.")
+          timing = json.loads(timing_path.read_text(encoding="utf-8"))
+          fps = int(timing.get("fps", 0))
+          expected_frames = int(timing.get("totalFrames", 0))
+          if fps != 30:
+              raise SystemExit(f"Expected 30 FPS from timing.json, found {fps}.")
+          if expected_frames != 1800:
+              raise SystemExit(f"Expected this Dancing Plague master to contain 1800 frames, timing.json says {expected_frames}.")
 
-          Path("diagnostic-output/diagnostic-report.txt").write_text(
-              "\n".join(report) + "\n",
-              encoding="utf-8"
+          chunk_dir = Path("rendered-chunks")
+          chunks = []
+          for path in chunk_dir.glob("chunk-*.mp4"):
+              match = re.fullmatch(r"chunk-(\d+)\.mp4", path.name)
+              if match:
+                  chunks.append((int(match.group(1)), path))
+          chunks.sort(key=lambda item: item[0])
+
+          if not chunks:
+              raise SystemExit("No chunk-XX.mp4 files were downloaded.")
+
+          indices = [index for index, _ in chunks]
+          expected_indices = list(range(len(chunks)))
+          if indices != expected_indices:
+              raise SystemExit(f"Chunk sequence is missing, duplicated, or not zero-based: {indices}")
+
+          total_frames = 0
+          report = [
+              "DANCING PLAGUE ASSEMBLY REPORT",
+              f"Timing FPS: {fps}",
+              f"Timing totalFrames: {expected_frames}",
+              f"Chunk count: {len(chunks)}",
+              "",
+          ]
+
+          for index, path in chunks:
+              command = [
+                  "ffprobe", "-v", "error", "-count_frames",
+                  "-select_streams", "v:0",
+                  "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration",
+                  "-of", "json", str(path),
+              ]
+              result = subprocess.run(command, check=True, capture_output=True, text=True)
+              streams = json.loads(result.stdout).get("streams", [])
+              if len(streams) != 1:
+                  raise SystemExit(f"{path.name}: expected exactly one video stream; found {len(streams)}.")
+              stream = streams[0]
+              count = int(stream.get("nb_read_frames", 0))
+              width = int(stream.get("width", 0))
+              height = int(stream.get("height", 0))
+              frame_rate = stream.get("r_frame_rate")
+              codec = stream.get("codec_name")
+
+              if count != 150:
+                  raise SystemExit(f"{path.name}: expected 150 frames, found {count}.")
+              if (width, height) != (1440, 2560):
+                  raise SystemExit(f"{path.name}: expected 1440x2560, found {width}x{height}.")
+              if frame_rate != "30/1":
+                  raise SystemExit(f"{path.name}: expected 30/1 FPS, found {frame_rate}.")
+              if codec != "h264":
+                  raise SystemExit(f"{path.name}: expected H.264 chunk, found {codec}.")
+
+              total_frames += count
+              line = (
+                  f"{path.name}: frames={count}, size={width}x{height}, "
+                  f"fps={frame_rate}, codec={codec}, duration={stream.get('duration')}"
+              )
+              print(line)
+              report.append(line)
+
+          print(f"TOTAL CHUNK FRAMES: {total_frames}")
+          report.extend(["", f"TOTAL CHUNK FRAMES: {total_frames}"])
+          if total_frames != expected_frames:
+              raise SystemExit(f"Chunk frame total {total_frames} does not match timing.json {expected_frames}.")
+
+          concat_path = Path("assembly-output/chunks.txt")
+          concat_path.write_text(
+              "".join(f"file '{path.resolve().as_posix()}'\n" for _, path in chunks),
+              encoding="utf-8",
           )
+          Path("assembly-output/expected-frames.txt").write_text(str(expected_frames), encoding="utf-8")
+          Path("assembly-output/fps.txt").write_text(str(fps), encoding="utf-8")
+          Path("assembly-output/assembly-report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
           PY
 
-      - name: Recreate the original silent concat and inspect its frame count
+      - name: Detect the prepared narration or final audio track
         shell: bash
+        env:
+          AUDIO_FILE: ${{ inputs.audio_file }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
+          import os
+          import subprocess
           from pathlib import Path
-          chunks = sorted(
-              Path("rendered-chunks").glob("chunk-*.mp4"),
-              key=lambda p: int(p.stem.split("-")[-1])
-          )
-          if not chunks:
-              raise SystemExit("No existing chunks were downloaded.")
-          Path("diagnostic-output/chunks.txt").write_text(
-              "".join(f"file '{p.resolve().as_posix()}'\n" for p in chunks)
-          )
+
+          base = Path("prepared-media").resolve()
+          if not base.is_dir():
+              raise SystemExit("prepared-media directory is missing.")
+
+          def probe_audio(path: Path):
+              result = subprocess.run(
+                  [
+                      "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,sample_rate,channels,duration",
+                      "-of", "json", str(path),
+                  ],
+                  capture_output=True, text=True,
+              )
+              if result.returncode != 0:
+                  return []
+              try:
+                  streams = json.loads(result.stdout).get("streams", [])
+              except json.JSONDecodeError:
+                  return []
+              return [stream for stream in streams if stream.get("codec_type") == "audio"]
+
+          requested = os.environ.get("AUDIO_FILE", "").strip()
+          if requested:
+              candidate = Path(requested)
+              if not candidate.is_absolute():
+                  if str(candidate).startswith("prepared-media/"):
+                      candidate = Path(candidate)
+                  else:
+                      candidate = base / candidate
+              candidate = candidate.resolve()
+              if not candidate.is_relative_to(base) or not candidate.is_file():
+                  raise SystemExit("audio_file must point to an existing file inside prepared-media.")
+              streams = probe_audio(candidate)
+              if not streams:
+                  raise SystemExit(f"The requested audio_file has no readable audio stream: {candidate}")
+              selected = candidate
+              candidates = [(candidate, streams)]
+          else:
+              candidates = []
+              audio_suffixes = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".mp4", ".mov", ".mkv", ".webm"}
+              for path in sorted(base.rglob("*")):
+                  if path.is_file() and path.suffix.lower() in audio_suffixes:
+                      streams = probe_audio(path)
+                      if streams:
+                          candidates.append((path.resolve(), streams))
+
+              if not candidates:
+                  raise SystemExit("No audio stream was found in prepared-media. Inspect the source run's prepared-media artifact.")
+
+              def score(path: Path) -> int:
+                  name = path.stem.lower().replace("-", "_").replace(" ", "_")
+                  points = 0
+                  if "final_mix" in name or "master_mix" in name or "final_audio" in name:
+                      points += 120
+                  if "mix" in name or "master" in name or "combined" in name:
+                      points += 90
+                  if "narration" in name or "voiceover" in name or "voice_over" in name:
+                      points += 70
+                  elif "voice" in name:
+                      points += 45
+                  if "audio" in name:
+                      points += 15
+                  return points
+
+              ranked = sorted(candidates, key=lambda item: score(item[0]), reverse=True)
+              best_score = score(ranked[0][0])
+              tied = [item for item in ranked if score(item[0]) == best_score]
+              if len(ranked) == 1:
+                  selected = ranked[0][0]
+              elif best_score > 0 and len(tied) == 1:
+                  selected = tied[0][0]
+              else:
+                  names = "\n".join(f"  - {path.relative_to(base)}" for path, _ in candidates)
+                  raise SystemExit(
+                      "Multiple audio files were found and no unique final/narration track could be identified. "
+                      "Rerun this assembly workflow and fill the audio_file input with the correct path inside prepared-media:\n"
+                      + names
+                  )
+
+          streams = probe_audio(selected)
+          if len(streams) < 1:
+              raise SystemExit("Selected audio file has no audio stream.")
+          print(f"Selected audio: {selected.relative_to(base)}")
+          for stream in streams:
+              print(
+                  f"Audio stream: codec={stream.get('codec_name')}, "
+                  f"sample_rate={stream.get('sample_rate')}, channels={stream.get('channels')}, "
+                  f"duration={stream.get('duration')}"
+              )
+          Path("assembly-output/audio-path.txt").write_text(str(selected), encoding="utf-8")
+          with Path("assembly-output/assembly-report.txt").open("a", encoding="utf-8") as report:
+              report.write(f"\nSelected audio: {selected.relative_to(base)}\n")
+              for stream in streams:
+                  report.write(
+                      f"Audio stream: codec={stream.get('codec_name')}, "
+                      f"sample_rate={stream.get('sample_rate')}, channels={stream.get('channels')}, "
+                      f"duration={stream.get('duration')}\n"
+                  )
           PY
 
-          ffmpeg -y -v error -f concat -safe 0 \
-            -i diagnostic-output/chunks.txt \
-            -map 0:v:0 -c:v copy -an \
-            diagnostic-output/silent-concat.mp4
+      - name: Normalize chunk timestamps and assemble the 1800-frame video (no scene rendering)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_FRAMES="$(cat assembly-output/expected-frames.txt)"
+          FPS="$(cat assembly-output/fps.txt)"
+
+          ffmpeg -y -hide_banner -loglevel warning \
+            -f concat -safe 0 -i assembly-output/chunks.txt \
+            -map 0:v:0 -an \
+            -vf "settb=AVTB,setpts=N/(${FPS}*TB),setsar=1" \
+            -frames:v "$EXPECTED_FRAMES" \
+            -r "$FPS" -fps_mode cfr \
+            -c:v libx264 -preset slow -crf 16 \
+            -profile:v high -pix_fmt yuv420p \
+            -video_track_timescale 90000 \
+            -movflags +faststart \
+            assembly-output/video-normalized.mp4
 
           ffprobe -v error -count_frames -select_streams v:0 \
-            -show_entries stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration \
-            -of json diagnostic-output/silent-concat.mp4 \
-            > diagnostic-output/concat-probe.json
+            -show_entries stream=codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration \
+            -of json assembly-output/video-normalized.mp4 \
+            > assembly-output/normalized-probe.json
 
           python3 - <<'PY'
           import json
           from pathlib import Path
-          data = json.loads(Path("diagnostic-output/concat-probe.json").read_text())
+          data = json.loads(Path("assembly-output/normalized-probe.json").read_text(encoding="utf-8"))
           streams = data.get("streams", [])
-          if not streams:
-              raise SystemExit("FFprobe found no video stream in the diagnostic concat.")
+          if len(streams) != 1:
+              raise SystemExit(f"Normalized video must have one video stream; found {len(streams)}.")
           stream = streams[0]
-          summary = (
-              "ORIGINAL-STYLE CONCAT RESULT:\n"
-              f"  frames: {stream.get('nb_read_frames')}\n"
-              f"  size: {stream.get('width')}x{stream.get('height')}\n"
-              f"  fps: {stream.get('r_frame_rate')}\n"
-              f"  duration: {stream.get('duration')}\n"
-          )
-          print(summary)
-          with Path("diagnostic-output/diagnostic-report.txt").open("a") as f:
-              f.write("\n" + summary)
+          checks = {
+              "codec": stream.get("codec_name") == "h264",
+              "width": int(stream.get("width", 0)) == 1440,
+              "height": int(stream.get("height", 0)) == 2560,
+              "fps": stream.get("r_frame_rate") == "30/1",
+              "frames": int(stream.get("nb_read_frames", 0)) == 1800,
+          }
+          display_fields = {
+              "codec": stream.get("codec_name"),
+              "width": stream.get("width"),
+              "height": stream.get("height"),
+              "fps": stream.get("r_frame_rate"),
+              "frames": stream.get("nb_read_frames"),
+          }
+          for name, passed in checks.items():
+              print(f"Normalized video {name}: {'PASS' if passed else 'FAIL'} ({display_fields[name]})")
+          if not all(checks.values()):
+              raise SystemExit("Normalized video failed a quality/timeline verification check.")
+          duration = float(stream.get("duration", 0))
+          if abs(duration - 60.0) > 0.10:
+              raise SystemExit(f"Normalized video duration should be 60 seconds; ffprobe reports {duration}.")
+          print(f"Normalized video duration: {duration:.6f} seconds")
+          with Path("assembly-output/assembly-report.txt").open("a", encoding="utf-8") as report:
+              report.write(
+                  "\nNORMALIZED VIDEO VERIFICATION: PASS\n"
+                  f"Codec: {stream.get('codec_name')}\n"
+                  f"Resolution: {stream.get('width')}x{stream.get('height')}\n"
+                  f"FPS: {stream.get('r_frame_rate')}\n"
+                  f"Frames: {stream.get('nb_read_frames')}\n"
+                  f"Video stream duration: {duration:.6f}\n"
+              )
           PY
 
-      - name: Upload diagnostic report only
+      - name: Mux the existing audio track exactly once
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUDIO_PATH="$(cat assembly-output/audio-path.txt)"
+          mkdir -p out
+
+          ffmpeg -y -hide_banner -loglevel warning \
+            -i assembly-output/video-normalized.mp4 \
+            -i "$AUDIO_PATH" \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 256k \
+            -map_metadata -1 \
+            -movflags +faststart \
+            out/dancing-plague-video.mp4
+
+      - name: Verify final MP4 video frames, resolution, FPS and audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          ffprobe -v error -count_frames \
+            -show_entries "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration,sample_rate,channels:format=duration,size" \
+            -of json out/dancing-plague-video.mp4 \
+            > assembly-output/final-probe.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("assembly-output/final-probe.json").read_text(encoding="utf-8"))
+          streams = data.get("streams", [])
+          video = [s for s in streams if s.get("codec_type") == "video"]
+          audio = [s for s in streams if s.get("codec_type") == "audio"]
+          if len(video) != 1:
+              raise SystemExit(f"Final MP4 must contain exactly one video stream; found {len(video)}.")
+          if len(audio) != 1:
+              raise SystemExit(f"Final MP4 must contain exactly one audio stream; found {len(audio)}.")
+
+          v = video[0]
+          checks = {
+              "H.264 codec": v.get("codec_name") == "h264",
+              "1440x2560 resolution": (int(v.get("width", 0)), int(v.get("height", 0))) == (1440, 2560),
+              "30 FPS": v.get("r_frame_rate") == "30/1",
+              "1800 video frames": int(v.get("nb_read_frames", 0)) == 1800,
+              "AAC audio": audio[0].get("codec_name") == "aac",
+          }
+          for label, passed in checks.items():
+              print(f"{label}: {'PASS' if passed else 'FAIL'}")
+          if not all(checks.values()):
+              raise SystemExit("Final MP4 failed verification; artifact will not be uploaded as complete.")
+
+          video_duration = float(v.get("duration", 0))
+          if abs(video_duration - 60.0) > 0.10:
+              raise SystemExit(f"Final video stream duration is unexpected: {video_duration} seconds.")
+
+          a = audio[0]
+          format_duration = data.get("format", {}).get("duration", "unknown")
+          summary = (
+              "\nFINAL MP4 VERIFICATION: PASS\n"
+              f"Video codec: {v.get('codec_name')}\n"
+              f"Resolution: {v.get('width')}x{v.get('height')}\n"
+              f"FPS: {v.get('r_frame_rate')}\n"
+              f"Video frames: {v.get('nb_read_frames')}\n"
+              f"Video stream duration: {video_duration:.6f}\n"
+              f"Audio codec: {a.get('codec_name')}\n"
+              f"Audio sample rate: {a.get('sample_rate')}\n"
+              f"Audio channels: {a.get('channels')}\n"
+              f"Container duration (includes audio): {format_duration}\n"
+              f"File size: {data.get('format', {}).get('size', 'unknown')} bytes\n"
+          )
+          print(summary)
+          with Path("assembly-output/assembly-report.txt").open("a", encoding="utf-8") as report:
+              report.write(summary)
+          PY
+
+      - name: Upload final MP4 and assembly report
         uses: actions/upload-artifact@v4
         with:
-          name: dancing-plague-frame-diagnostic
-          path: diagnostic-output/diagnostic-report.txt
+          name: dancing-plague-final-mp4
+          path: |
+            out/dancing-plague-video.mp4
+            assembly-output/assembly-report.txt
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
           
